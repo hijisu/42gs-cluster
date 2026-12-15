@@ -89,3 +89,77 @@ jobs:
         run: npm test
       - name: Build
         run: npm run build
+
+  # main 푸시에서 검사가 통과하면 k8s 배포용 이미지를 GHCR에 올린다. PR(포크 포함)에서는 돌지 않는다.
+  image:
+    name: image (${{ matrix.name }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - name: backend
+            context: backend
+            file: backend/Dockerfile
+            target: prod
+          # k8s/scripts/build.sh 와 같은 이미지. 모의 로그인을 끌 때 DJANGO_DEBUG=false 와 함께 deploy/web.Dockerfile 로 바꾼다.
+          - name: web
+            context: .
+            file: k8s/web.Dockerfile
+            target: ""
+    steps:
+      - uses: actions/checkout@v4
+      - id: tag
+        run: echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/hijisu/gs42/${{ matrix.name }}:${{ steps.tag.outputs.tag }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  # 올린 태그를 배포 저장소(hijae/infra)에 커밋한다. 실제 배포는 클러스터의 Argo CD가 한다.
+  release:
+    name: release
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    concurrency:
+      group: infra-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: hijae/infra
+          ssh-key: ${{ secrets.INFRA_DEPLOY_KEY }}
+      - name: Set image tags
+        working-directory: clusters/workloads/gs42
+        run: |
+          TAG=${GITHUB_SHA::7}
+          kustomize edit set image \
+            ghcr.io/hijisu/gs42/backend:$TAG \
+            ghcr.io/hijisu/gs42/web:$TAG
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "gs42: ${GITHUB_SHA::7}" || exit 0
+          for i in 1 2 3; do git pull --rebase -q && git push -q && exit 0; sleep 5; done
+          exit 1
